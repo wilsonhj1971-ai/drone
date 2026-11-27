@@ -1,0 +1,345 @@
+"""
+Drone early-warning monitor (Windows).
+
+Sensors (each reports its real status in the GUI):
+  1. BLE Remote ID   - TP-Link BT dongle via bleak
+  2. Wi-Fi Remote ID - needs monitor mode (usually NOT available on Windows)
+  3. HackRF RF bands - detects transmissions from drones WITHOUT Remote ID
+                       (needs hackrf_sweep on PATH)
+
+Only real data is displayed. No bearing/distance is shown, because one
+antenna cannot provide it.
+
+pip install bleak scapy
+"""
+import asyncio
+import collections
+import shutil
+import statistics
+import struct
+import subprocess
+import threading
+import time
+import tkinter as tk
+from tkinter import ttk
+
+try:
+    import winsound
+except ImportError:
+    winsound = None
+
+from bleak import BleakScanner
+
+# ------------------------------------------------------------------ config
+ASTM_UUID = "0000fffa-0000-1000-8000-00805f9b34fb"
+ASTM_OUI = b"\xfa\x0b\xbc"
+
+BANDS = {                      # name: (low MHz, high MHz), keep sorted by low
+    "433 MHz": (430, 440),
+    "900 MHz": (860, 930),
+    "1.2 GHz": (1150, 1350),
+    "2.4 GHz": (2400, 2500),
+    "5.8 GHz": (5650, 5950),
+}
+THRESH_DB = 10        # dB over baseline = hot bin
+MIN_BINS = 3          # hot 1 MHz bins needed in a band
+PERSIST = 3           # consecutive sweeps required
+BASE_SWEEPS = 40      # baseline learning length (keep area drone-free)
+TARGET_TTL = 30       # seconds before a Remote ID target is dropped
+WIFI_IFACE = None     # e.g. r"\Device\NPF_{...}"; None = skip Wi-Fi
+
+UA_TYPES = {0: "None", 1: "Aeroplane", 2: "Multirotor", 3: "Gyroplane",
+            4: "VTOL", 5: "Ornithopter", 6: "Glider", 7: "Kite",
+            8: "Free balloon", 9: "Captive balloon", 10: "Airship",
+            11: "Parachute", 12: "Rocket", 13: "Tethered",
+            14: "Ground obstacle", 15: "Other"}
+
+# ------------------------------------------------------------ shared state
+lock = threading.Lock()
+targets = {}                                   # id -> dict
+band_state = {n: {"delta": 0.0, "bins": 0, "alert": False} for n in BANDS}
+status = {"BLE": "starting", "WIFI": "off", "HACKRF": "starting"}
+relearn = threading.Event()
+last_beep = {}
+
+
+def alarm(key, min_gap=20):
+    """Rate-limited, non-blocking alarm."""
+    now = time.time()
+    if now - last_beep.get(key, 0) < min_gap:
+        return
+    last_beep[key] = now
+    if winsound:
+        threading.Thread(target=lambda: [winsound.Beep(2000, 200) for _ in range(3)],
+                         daemon=True).start()
+
+
+# ------------------------------------------------------- Remote ID parsing
+def cstr(b):
+    return b.split(b"\x00")[0].decode("ascii", "replace")
+
+
+def parse_message(m):
+    out = {}
+    if len(m) < 25:
+        return out
+    t = m[0] >> 4
+    if t == 0:
+        out["uid"] = cstr(m[2:22])
+        out["ua"] = UA_TYPES.get(m[1] & 0x0F, "?")
+    elif t == 1:
+        lat, lon = struct.unpack("<ii", m[5:13])
+        out["pos"] = (lat * 1e-7, lon * 1e-7)
+        out["alt"] = struct.unpack("<H", m[15:17])[0] * 0.5 - 1000
+    elif t == 4:
+        lat, lon = struct.unpack("<ii", m[2:10])
+        out["op"] = (lat * 1e-7, lon * 1e-7)
+    elif t == 5:
+        out["opid"] = cstr(m[2:22])
+    return out
+
+
+def parse_pack(d):
+    out = {}
+    if len(d) >= 3 and d[0] >> 4 == 0xF:
+        size, count = d[1], d[2]
+        for i in range(count):
+            out.update(parse_message(d[3 + i * size: 3 + (i + 1) * size]))
+    else:
+        out.update(parse_message(d[:25]))
+    return out
+
+
+def register(source, addr, rssi, fields):
+    key = f"{source}:{addr}"
+    with lock:
+        t = targets.setdefault(key, {"source": source, "addr": addr, "info": {},
+                                     "first": time.time()})
+        t["info"].update(fields)
+        t["rssi"] = rssi
+        t["seen"] = time.time()
+        new = "alerted" not in t
+        t["alerted"] = True
+    if new:
+        alarm(key, 1)
+
+
+# ------------------------------------------------------------------- BLE
+def ble_cb(device, adv):
+    data = adv.service_data.get(ASTM_UUID)
+    if data and len(data) > 2 and data[0] == 0x0D:
+        register("BLE", device.address, adv.rssi, parse_pack(bytes(data[2:])))
+
+
+async def ble_main():
+    while True:
+        try:
+            async with BleakScanner(ble_cb, scanning_mode="active"):
+                status["BLE"] = "scanning"
+                while True:
+                    await asyncio.sleep(1)
+        except Exception as e:
+            status["BLE"] = f"ERROR: {e}"
+            await asyncio.sleep(3)
+
+
+def ble_thread():
+    asyncio.run(ble_main())
+
+
+# ----------------------------------------------------------------- Wi-Fi
+def wifi_thread():
+    if not WIFI_IFACE:
+        status["WIFI"] = "off (no monitor mode on Windows)"
+        return
+    try:
+        from scapy.all import sniff, Dot11, Dot11Beacon, Dot11Elt, RadioTap
+    except Exception as e:
+        status["WIFI"] = f"ERROR: {e}"
+        return
+    count = [0]
+
+    def handler(pkt):
+        count[0] += 1
+        if not pkt.haslayer(Dot11Beacon):
+            return
+        rssi = getattr(pkt[RadioTap], "dBm_AntSignal", None) if pkt.haslayer(RadioTap) else None
+        elt = pkt.getlayer(Dot11Elt)
+        while elt:
+            info = bytes(elt.info)
+            if elt.ID == 221 and info[:3] == ASTM_OUI and len(info) > 5 and info[3] == 0x0D:
+                register("WIFI", pkt[Dot11].addr2, rssi, parse_pack(info[5:]))
+            elt = elt.payload.getlayer(Dot11Elt)
+
+    def watchdog():
+        time.sleep(30)
+        if count[0] == 0:
+            status["WIFI"] = "NO PACKETS - monitor mode not working"
+    threading.Thread(target=watchdog, daemon=True).start()
+    try:
+        status["WIFI"] = "capturing"
+        sniff(iface=WIFI_IFACE, prn=handler, store=False)
+    except Exception as e:
+        status["WIFI"] = f"ERROR: {e}"
+
+
+# ---------------------------------------------------------------- HackRF
+def band_of(mhz):
+    for n, (lo, hi) in BANDS.items():
+        if lo <= mhz < hi:
+            return n
+
+
+def hackrf_thread():
+    exe = shutil.which("hackrf_sweep")
+    if not exe:
+        status["HACKRF"] = "NOT FOUND (hackrf_sweep not on PATH)"
+        return
+    cmd = [exe, "-w", "1000000", "-l", "32", "-g", "30"]
+    for lo, hi in BANDS.values():
+        cmd += ["-f", f"{lo}:{hi}"]
+    try:
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, text=True)
+    except Exception as e:
+        status["HACKRF"] = f"ERROR: {e}"
+        return
+
+    base_samples = collections.defaultdict(list)
+    base = {}
+    sweeps, last_low = 0, None
+    hot = collections.defaultdict(set)
+    delta = collections.defaultdict(float)
+    streak = collections.defaultdict(int)
+    status["HACKRF"] = "learning baseline"
+
+    for line in p.stdout:
+        if relearn.is_set():
+            relearn.clear()
+            base_samples.clear(); base.clear(); sweeps = 0
+            status["HACKRF"] = "learning baseline"
+        f = [x.strip() for x in line.split(",")]
+        if len(f) < 7:
+            continue
+        try:
+            f_low, width = int(f[2]), float(f[4])
+            powers = list(map(float, f[6:]))
+        except ValueError:
+            continue
+        if last_low is not None and f_low < last_low:       # sweep finished
+            sweeps += 1
+            if sweeps == BASE_SWEEPS:
+                base = {k: statistics.median(v) for k, v in base_samples.items()}
+                status["HACKRF"] = "monitoring"
+            elif sweeps > BASE_SWEEPS:
+                for n in BANDS:
+                    streak[n] = streak[n] + 1 if len(hot[n]) >= MIN_BINS else 0
+                    alert = streak[n] >= PERSIST
+                    with lock:
+                        was = band_state[n]["alert"]
+                        band_state[n] = {"delta": delta[n], "bins": len(hot[n]),
+                                         "alert": alert}
+                    if alert and not was:
+                        alarm("band" + n, 10)
+            hot.clear(); delta.clear()
+        last_low = f_low
+        for i, pw in enumerate(powers):
+            mhz = round((f_low + i * width) / 1e6)
+            b = band_of(mhz)
+            if b is None:
+                continue
+            if sweeps < BASE_SWEEPS:
+                base_samples[mhz].append(pw)
+            elif mhz in base:
+                d = pw - base[mhz]
+                if d > THRESH_DB:
+                    hot[b].add(mhz)
+                    delta[b] = max(delta[b], d)
+    status["HACKRF"] = "STOPPED (process exited)"
+
+
+# ------------------------------------------------------------------- GUI
+root = tk.Tk()
+root.title("DRONE EARLY WARNING")
+root.geometry("820x560")
+root.configure(bg="#0B0F19")
+
+banner = tk.Label(root, text="ALL CLEAR", font=("Helvetica", 22, "bold"),
+                  fg="#10B981", bg="#0B0F19")
+banner.pack(pady=(10, 0))
+note = tk.Label(root, text="Detects Remote ID broadcasts and RF activity only. "
+                "No bearing/range. Silence does NOT guarantee safety "
+                "(fiber-optic / silent drones).",
+                font=("Helvetica", 8), fg="#9CA3AF", bg="#0B0F19")
+note.pack()
+
+status_lbl = tk.Label(root, font=("Courier", 9), fg="#FFFFFF", bg="#0B0F19", justify="left")
+status_lbl.pack(pady=6)
+
+cols = ("src", "id", "info", "rssi", "age")
+tree = ttk.Treeview(root, columns=cols, show="headings", height=8)
+for c, w in zip(cols, (60, 220, 340, 70, 60)):
+    tree.heading(c, text=c.upper())
+    tree.column(c, width=w, anchor="w")
+tree.pack(fill="x", padx=10)
+
+canvas = tk.Canvas(root, width=780, height=150, bg="#0B0F19", highlightthickness=0)
+canvas.pack(pady=8)
+
+tk.Button(root, text="RE-LEARN RF BASELINE (area must be drone-free)",
+          command=relearn.set).pack(pady=4)
+
+
+def fmt_info(i):
+    parts = []
+    if "uid" in i: parts.append(i["uid"])
+    if "ua" in i: parts.append(i["ua"])
+    if "pos" in i: parts.append("pos %.5f,%.5f" % i["pos"])
+    if "alt" in i: parts.append("alt %.0fm" % i["alt"])
+    if "op" in i: parts.append("operator %.5f,%.5f" % i["op"])
+    return "  ".join(parts) or "(partial data)"
+
+
+def refresh():
+    now = time.time()
+    with lock:
+        for k in [k for k, t in targets.items() if now - t["seen"] > TARGET_TTL]:
+            del targets[k]
+        rows = [(t["source"], t["addr"], fmt_info(t["info"]),
+                 "n/a" if t.get("rssi") is None else f"{t['rssi']} dBm",
+                 f"{now - t['seen']:.0f}s") for t in targets.values()]
+        bands = dict(band_state)
+    tree.delete(*tree.get_children())
+    for r in rows:
+        tree.insert("", "end", values=r)
+
+    rf_alert = [n for n, s in bands.items() if s["alert"]]
+    if rows or rf_alert:
+        what = []
+        if rows: what.append(f"{len(rows)} REMOTE-ID DRONE(S)")
+        if rf_alert: what.append("RF: " + ", ".join(rf_alert))
+        banner.config(text="WARNING  " + " | ".join(what), fg="#EF4444")
+    else:
+        banner.config(text="NO DETECTION", fg="#10B981")
+
+    status_lbl.config(text="   ".join(f"{k}: {v}" for k, v in status.items()))
+
+    canvas.delete("all")
+    canvas.create_text(10, 8, anchor="w", fill="#06B6D4", font=("Helvetica", 8, "bold"),
+                       text="RF ACTIVITY ABOVE BASELINE (dB)")
+    w = 780 / len(BANDS)
+    for i, (n, s) in enumerate(bands.items()):
+        x = i * w + 20
+        h = min(s["delta"], 40) * 2.5
+        col = "#EF4444" if s["alert"] else "#06B6D4"
+        canvas.create_rectangle(x, 130 - h, x + w - 50, 130, fill=col, outline="")
+        canvas.create_text(x + (w - 50) / 2, 142, text=n, fill="#FFFFFF", font=("Helvetica", 8))
+        canvas.create_text(x + (w - 50) / 2, 120 - h, text=f"{s['delta']:.0f} dB / {s['bins']} bins",
+                           fill="#9CA3AF", font=("Helvetica", 7))
+    root.after(500, refresh)
+
+
+for fn in (ble_thread, wifi_thread, hackrf_thread):
+    threading.Thread(target=fn, daemon=True).start()
+root.after(500, refresh)
+root.mainloop()
