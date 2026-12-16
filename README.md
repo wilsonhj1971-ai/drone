@@ -3,6 +3,9 @@
 This branch ports the Windows drone early-warning Python app to C++20 and Qt 6.
 The portable detection core is shared by the Windows and future Raspberry Pi builds.
 
+The standalone PortaPack H2/H2M firmware app is maintained separately under
+[`portapack/`](portapack/README.md); it is not part of the Qt desktop target.
+
 ## Included
 
 - ASTM Remote ID message parsing
